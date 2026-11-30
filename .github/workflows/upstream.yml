@@ -1,0 +1,150 @@
+name: Update stable upstream
+
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: spoofskipper-upstream
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'stek29/spoofskipper-sing-box'
+    runs-on: ubuntu-latest
+    outputs:
+      target: ${{ steps.release.outputs.target }}
+      branch: ${{ steps.release.outputs.branch }}
+      existing: ${{ steps.release.outputs.existing }}
+      base: ${{ steps.release.outputs.base }}
+      commit: ${{ steps.bundle.outputs.commit }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          ref: spoofskipper-v1.14
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find a stable upstream release requiring review
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          target=$(gh api repos/SagerNet/sing-box/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$target" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$target" == "$(cat UPSTREAM_VERSION)" ]]; then
+            echo 'Already up to date.'
+            exit 0
+          fi
+          branch="upstream/$target"
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base spoofskipper-v1.14 --head "$branch" --state open --json url --jq '.[0].url // empty')
+          {
+            echo "target=$target"
+            echo "branch=$branch"
+            echo "base=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          if [[ -n "$existing" ]]; then
+            echo "existing=true" >> "$GITHUB_OUTPUT"
+            echo "Review pending; ensuring head checks: $existing" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Prepare or resume the candidate source
+        if: steps.release.outputs.target != '' && steps.release.outputs.existing != 'true'
+        env:
+          TARGET: ${{ steps.release.outputs.target }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [[ -n $(git ls-remote --heads origin "refs/heads/$BRANCH") ]]; then
+            git fetch --no-tags origin "refs/heads/$BRANCH"
+            git switch -c "$BRANCH" FETCH_HEAD
+            [[ "$(cat UPSTREAM_VERSION)" == "$TARGET" ]]
+          else
+            git switch -c "$BRANCH"
+            bash .github/scripts/prepare-upstream.sh "$TARGET"
+          fi
+      - uses: actions/setup-go@v5
+        if: steps.release.outputs.target != '' && steps.release.outputs.existing != 'true'
+        with:
+          go-version-file: go.mod
+      - name: Test proposed source with read-only permissions and no stored credentials
+        if: steps.release.outputs.target != '' && steps.release.outputs.existing != 'true'
+        run: bash .github/scripts/check-fork.sh
+      - name: Export the tested commit without executing it in the publishing job
+        id: bundle
+        if: steps.release.outputs.target != '' && steps.release.outputs.existing != 'true'
+        env:
+          BASE: ${{ steps.release.outputs.base }}
+        run: |
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor "$BASE" HEAD
+          git bundle create "$RUNNER_TEMP/upstream.bundle" HEAD "^$BASE"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.target != '' && steps.release.outputs.existing != 'true'
+        with:
+          name: tested-upstream
+          path: ${{ runner.temp }}/upstream.bundle
+          retention-days: 7
+
+  publish-pr:
+    needs: validate
+    if: needs.validate.outputs.target != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ needs.validate.outputs.target }}
+      BRANCH: ${{ needs.validate.outputs.branch }}
+      COMMIT: ${{ needs.validate.outputs.commit }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        if: needs.validate.outputs.existing != 'true'
+        with:
+          ref: ${{ needs.validate.outputs.base }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: needs.validate.outputs.existing != 'true'
+        with:
+          name: tested-upstream
+          path: ${{ runner.temp }}/tested-upstream
+      - name: Push the tested Git objects and open a review PR
+        if: needs.validate.outputs.existing != 'true'
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git config core.hooksPath /dev/null
+          git bundle verify "$RUNNER_TEMP/tested-upstream/upstream.bundle"
+          git fetch "$RUNNER_TEMP/tested-upstream/upstream.bundle" HEAD
+          [[ "$(git rev-parse FETCH_HEAD)" == "$COMMIT" ]]
+          git merge-base --is-ancestor HEAD "$COMMIT"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="$RUNNER_TEMP/upstream-pr.md"
+          cat > "$body" <<EOF
+          Merges upstream stable $TARGET into the fork, retaining its patch history.
+
+          Validated commit: $COMMIT
+          Checks: source ancestry, updater merge/conflict tests, tagged patch race tests, vet, and CLI build.
+          Evidence: $run_url
+
+          Candidate code runs in a read-only job without stored credentials. A separate job publishes the tested Git objects and explicitly dispatches checks on the PR branch. Human review is required; auto-merge is disabled. After merge, base-branch CI repeats checks and publishes the immutable module tag in FORK_VERSION. Review lifecycle, selector, and URLTest changes and run consumer integration tests before merging.
+          EOF
+          git push origin "$COMMIT:refs/heads/$BRANCH"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base spoofskipper-v1.14 --head "$BRANCH" --title "Merge upstream $TARGET" --body-file "$body"
+      - name: Ensure checks on the current PR head, including retry after partial failure
+        run: |
+          head=$(gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)
+          checks=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow spoofskipper.yml --branch "$BRANCH" --commit "$head" --event workflow_dispatch --json status,conclusion --jq '[.[] | select(.status != "completed" or .conclusion == "success")] | length')
+          if [[ "$checks" == 0 ]]; then
+            gh workflow run spoofskipper.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          else
+            echo "Current PR head already has running or successful dispatched checks."
+          fi

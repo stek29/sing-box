@@ -1,6 +1,6 @@
 # Spoofskipper fork
 
-Upstream base: SagerNet/sing-box v1.14.4.
+Upstream base: see `UPSTREAM_VERSION`. Published module version: `FORK_VERSION`.
 
 The embedder enables transactional outbound updates with
 `box.Options.EnableOutboundUpdates` before starting the box. It validates the
@@ -19,10 +19,59 @@ outlive their leaf scope. Box shutdown also releases undrained and staged leaves
 
 ## Upstream updates
 
-The fork Renovate rule matches stable upstream tags against the base line
-above. When the rule is enabled, its proposed documentation update opens
-the rebase review. Rebase the
-fork patches in a review branch, update the base and review upstream lifecycle,
-selector and URLTest changes. Run the tagged fork race workflow and the
-spoofskipper engine integration suite against that checkout. After review and
-successful checks, tag the exact tested commit manually as `vX.Y.Z-ss.N`.
+Repository: https://github.com/stek29/spoofskipper-sing-box. The Go module
+declaration remains `github.com/sagernet/sing-box`; consumers replace it with
+`github.com/stek29/spoofskipper-sing-box vX.Y.Z-ss.N`.
+
+`spoofskipper-v1.14` is the maintenance and default branch. The name is
+historical; stable minor updates are also proposed for review. The daily
+`Update stable upstream` workflow reads the latest non-prerelease GitHub
+release from SagerNet/sing-box, fetches its exact tag, and merges actual source
+into `upstream/vX.Y.Z`. It retains the fork patch commits as ancestors. Merge
+conflicts fail the workflow visibly and leave the maintenance branch unchanged.
+It updates `UPSTREAM_VERSION` and proposes `FORK_VERSION=vX.Y.Z-ss.1` only
+after the source merge. A version-string change alone fails ancestry checks.
+The fork owns `.github/workflows`: the merge retains that directory from the
+fork rather than importing upstream CI or publishing workflows. This also keeps
+pushes within `GITHUB_TOKEN` permissions, which cannot modify workflow files.
+Review relevant upstream build/CI changes manually when needed.
+
+Before opening a PR it runs updater regression tests, validates upstream
+ancestry, runs the existing tagged patch race tests, vets the touched packages,
+and builds the CLI in a read-only job without stored checkout credentials.
+A separate write-enabled job imports the tested Git bundle, verifies its commit
+identity, and publishes it without executing any candidate code. It then
+explicitly dispatches `Spoofskipper outbound
+updates` on the proposed branch so checks attach to the PR commit despite
+GitHub suppressing push/PR workflow events generated with `GITHUB_TOKEN`.
+No PAT or GitHub App secret is needed. Actions must be enabled and the repository
+must allow Actions to create PRs; the updater requests only contents, PR and
+Actions write permissions. A failed dispatch is a failed updater run.
+
+Review upstream lifecycle, selector and URLTest changes, and run spoofskipper
+engine integration tests against the proposed commit before merging. There is
+no auto-merge. Use a merge commit (not squash/rebase) to preserve upstream
+ancestry. After the reviewed PR merges, base-branch CI repeats all checks and
+publishes the tested commit as an immutable module tag. Existing tags are never
+moved. For a fork-only patch release, increment the `-ss.N` suffix in the PR.
+No binary/container/GitHub release is created by this workflow.
+
+If an update PR is pending, the scheduler preserves its source and ensures its
+current head has running or successful dispatched checks, retrying missing or
+failed dispatches. A pushed branch without a PR is validated again and its PR
+creation retried. Rebase or merge the current maintenance branch into a pending
+PR when needed. To abandon a closed update PR, delete its `upstream/vX.Y.Z`
+branch after review before retrying. Conflicts can be reproduced locally with
+`bash .github/scripts/prepare-upstream.sh vX.Y.Z` from a clean checkout.
+
+Renovate maintains workflow action dependencies only, with automerge disabled.
+Its GitHub App must be installed for this repository for those PRs; stable
+upstream source updates do not depend on Renovate installation. Consumer
+Renovate should use `github-tags` for `stek29/spoofskipper-sing-box`, allowing
+only `vX.Y.Z-ss.N` tags and prereleases, since `-ss.N` is a SemVer prerelease.
+
+Activation: merge the maintenance setup PR into the default branch, then run
+`gh workflow run upstream.yml --repo stek29/spoofskipper-sing-box` and verify
+the resulting update PR and explicitly dispatched checks. Scheduled workflows
+only run from the default branch; GitHub can suspend them after 60 days without
+repository activity. Keep Actions failure notifications enabled.
