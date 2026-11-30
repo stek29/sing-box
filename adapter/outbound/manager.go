@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -15,6 +16,13 @@ import (
 var _ adapter.OutboundManager = (*Manager)(nil)
 
 type Manager struct {
+	graph                   Graph
+	updates                 sync.Mutex
+	scope                   *adapter.Scope
+	owners                  map[string]*leafScope
+	ready                   bool
+	ownLeaves               bool
+	notify                  func()
 	registry                adapter.OutboundRegistry
 	endpoint                adapter.EndpointManager
 	defaultTag              string
@@ -28,6 +36,7 @@ type Manager struct {
 func NewManager(registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, defaultTag string) *Manager {
 	return &Manager{
 		registry:      registry,
+		owners:        make(map[string]*leafScope),
 		endpoint:      endpoint,
 		defaultTag:    defaultTag,
 		outboundByTag: make(map[string]adapter.Outbound),
@@ -59,11 +68,14 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			m.outboundByTag[directOutbound.Tag()] = directOutbound
 			m.defaultOutbound = directOutbound
 		}
+		m.scope = scope
+		m.graph.install(&generation{order: m.outbounds, index: m.outboundByTag, selectors: make(map[string]*SelectorView)})
+		m.outbounds, m.outboundByTag = nil, nil
 	}
-	outbounds := m.outbounds
+	outbounds := m.graph.current.Load().order
 	m.access.Unlock()
 	if stage == adapter.StartStateStart {
-		return m.startOutbounds(scope, append(outbounds, common.Map(m.endpoint.Endpoints(), func(it adapter.Endpoint) adapter.Outbound { return it })...))
+		return m.startOutbounds(scope, append(slices.Clone(outbounds), common.Map(m.endpoint.Endpoints(), func(it adapter.Endpoint) adapter.Outbound { return it })...))
 	}
 	for _, outbound := range outbounds {
 		lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
@@ -71,7 +83,7 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			continue
 		}
 		name := "outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
-		err := scope.Start(name, lifecycle, stage)
+		err := m.startOutbound(scope, outbound, name, lifecycle, stage)
 		if err != nil {
 			return err
 		}
@@ -97,7 +109,9 @@ func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbo
 			}
 			started[outboundTag] = true
 			canContinue = true
-			if endpoint, isEndpoint := outboundToStart.(adapter.Endpoint); isEndpoint {
+			// Lifecycle outbounds also structurally implement adapter.Endpoint.
+			// Only the registered endpoints belong to the endpoint manager.
+			if endpoint, found := m.endpoint.Get(outboundTag); found && endpoint == outboundToStart {
 				err := m.endpoint.StartEndpoint(endpoint)
 				if err != nil {
 					return err
@@ -109,7 +123,7 @@ func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbo
 				continue
 			}
 			name := "outbound/" + outboundToStart.Type() + "[" + outboundTag + "]"
-			err := scope.Start(name, lifecycle, adapter.StartStateStart)
+			err := m.startOutbound(scope, outboundToStart, name, lifecycle, adapter.StartStateStart)
 			if err != nil {
 				return err
 			}
@@ -147,12 +161,19 @@ func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbo
 func (m *Manager) Outbounds() []adapter.Outbound {
 	m.access.RLock()
 	defer m.access.RUnlock()
-	return m.outbounds
+	if view := m.graph.current.Load(); view != nil {
+		return slices.Clone(view.order)
+	}
+	return slices.Clone(m.outbounds)
 }
 
 func (m *Manager) Outbound(tag string) (adapter.Outbound, bool) {
 	m.access.RLock()
-	outbound, found := m.outboundByTag[tag]
+	index := m.outboundByTag
+	if view := m.graph.current.Load(); view != nil {
+		index = view.index
+	}
+	outbound, found := index[tag]
 	m.access.RUnlock()
 	if found {
 		return outbound, true
@@ -176,6 +197,9 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 	}
 	m.access.Lock()
 	defer m.access.Unlock()
+	if m.graph.current.Load() != nil {
+		return m.graph.appendOutbound(outbound)
+	}
 	_, loaded := m.outboundByTag[tag]
 	if loaded {
 		return E.New("duplicate outbound tag: ", tag)
