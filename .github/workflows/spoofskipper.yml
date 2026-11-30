@@ -2,9 +2,14 @@ name: Spoofskipper outbound updates
 
 on:
   push:
-    branches: [spoofskipper-hot-update]
+    branches: [spoofskipper-v1.14, spoofskipper-hot-update, 'codex/**', 'upstream/**']
   pull_request:
     branches: [spoofskipper-v1.14]
+  workflow_dispatch:
+
+concurrency:
+  group: spoofskipper-checks-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -14,12 +19,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run tagged synthetic race tests
-        run: >-
-          go test -race
-          -tags with_quic,with_utls,with_wireguard,with_gvisor,with_clash_api,badlinkname,tfogo_checklinkname0
-          -ldflags=-checklinkname=0
-          . ./adapter ./adapter/outbound ./protocol/group
+      - name: Verify source ancestry, updater, patch race tests, vet and build
+        run: bash .github/scripts/check-fork.sh
+
+  publish-tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/spoofskipper-v1.14'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          fetch-depth: 0
+      - name: Publish immutable module tag after reviewed merge and checks
+        shell: bash
+        run: |
+          version=$(cat FORK_VERSION)
+          if git show-ref --verify --quiet "refs/tags/$version"; then
+            echo "$version already exists; never move a published tag."
+            exit 0
+          fi
+          git tag "$version" "$GITHUB_SHA"
+          git push origin "refs/tags/$version"

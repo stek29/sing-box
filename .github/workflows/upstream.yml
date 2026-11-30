@@ -1,0 +1,88 @@
+name: Update stable upstream
+
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: spoofskipper-upstream
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.repository == 'stek29/spoofskipper-sing-box'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE_BRANCH: spoofskipper-v1.14
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          ref: spoofskipper-v1.14
+          fetch-depth: 0
+      - name: Find a stable upstream release requiring review
+        id: release
+        shell: bash
+        run: |
+          target=$(gh api repos/SagerNet/sing-box/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$target" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$target" == "$(cat UPSTREAM_VERSION)" ]]; then
+            echo 'Already up to date.'
+            exit 0
+          fi
+          branch="upstream/$target"
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" --state open --json url --jq '.[0].url // empty')
+          if [[ -n "$existing" ]]; then
+            echo "Review pending: $existing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -n $(git ls-remote --heads origin "refs/heads/$branch") ]]; then
+            echo "::error::Branch $branch already exists without an open PR; review it and remove it before retrying."
+            exit 1
+          fi
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+      - name: Merge upstream source while preserving fork commits
+        if: steps.release.outputs.target != ''
+        env:
+          TARGET: ${{ steps.release.outputs.target }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          bash .github/scripts/prepare-upstream.sh "$TARGET"
+      - uses: actions/setup-go@v5
+        if: steps.release.outputs.target != ''
+        with:
+          go-version-file: go.mod
+      - name: Test the exact proposed source before opening the PR
+        if: steps.release.outputs.target != ''
+        run: bash .github/scripts/check-fork.sh
+      - name: Push tested source, open a review PR, and dispatch its checks
+        if: steps.release.outputs.target != ''
+        env:
+          TARGET: ${{ steps.release.outputs.target }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="$RUNNER_TEMP/upstream-pr.md"
+          cat > "$body" <<EOF
+          Merges upstream stable $TARGET into the fork, retaining its patch history.
+
+          Validated commit: $commit
+          Checks: source ancestry, updater merge/conflict tests, tagged patch race tests, vet, and CLI build.
+          Evidence: $run_url
+
+          GITHUB_TOKEN-created PRs do not trigger another workflow automatically, so this job explicitly dispatches the fork checks on the PR branch. Human review is required; auto-merge is disabled. After merge, the base-branch workflow repeats checks and publishes the immutable module tag recorded in FORK_VERSION. Review upstream lifecycle, selector, and URLTest changes and run consumer integration tests before merging.
+          EOF
+          git push origin "HEAD:refs/heads/$BRANCH"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$BRANCH" --title "Merge upstream $TARGET" --body-file "$body"
+          gh workflow run spoofskipper.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
