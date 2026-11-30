@@ -31,6 +31,9 @@ if ! git merge --no-ff --no-commit "$upstream_commit"; then
   git merge --abort
   exit 1
 fi
+# CI belongs to this fork. GITHUB_TOKEN cannot import changed workflow files,
+# and upstream publishing automation must not replace the fork's checks.
+git restore --source=HEAD --staged --worktree -- .github/workflows
 printf '%s\n' "$target" > UPSTREAM_VERSION
 printf '%s-ss.1\n' "$target" > FORK_VERSION
 git add UPSTREAM_VERSION FORK_VERSION

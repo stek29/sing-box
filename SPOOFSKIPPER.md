@@ -31,6 +31,10 @@ into `upstream/vX.Y.Z`. It retains the fork patch commits as ancestors. Merge
 conflicts fail the workflow visibly and leave the maintenance branch unchanged.
 It updates `UPSTREAM_VERSION` and proposes `FORK_VERSION=vX.Y.Z-ss.1` only
 after the source merge. A version-string change alone fails ancestry checks.
+The fork owns `.github/workflows`: the merge retains that directory from the
+fork rather than importing upstream CI or publishing workflows. This also keeps
+pushes within `GITHUB_TOKEN` permissions, which cannot modify workflow files.
+Review relevant upstream build/CI changes manually when needed.
 
 Before opening a PR it runs updater regression tests, validates upstream
 ancestry, runs the existing tagged patch race tests, vets the touched packages,
