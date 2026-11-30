@@ -117,6 +117,9 @@ func TestUpdateRebindAndDrain(t *testing.T) {
 	f := newUpdateFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var interrupted atomic.Bool
+	f.a.interruptExternalConnections = true
+	defer f.a.AttachConnection(interruptRecorder{&interrupted})()
 	oldView := f.manager.SelectorGraph().Selector("a")
 	oldOrder := f.manager.Outbounds()
 	u, fresh, err := f.stage(ctx, replacementDelta(), -1)
@@ -136,6 +139,9 @@ func TestUpdateRebindAndDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
+	if interrupted.Load() {
+		t.Fatal("same-tag replacement interrupted an existing connection")
+	}
 	current, _ := f.manager.Outbound("shared")
 	if current != fresh || f.a.Selected("") != fresh || f.b.Selected("") != fresh || oldView.Selected() != f.original || oldOrder[2] != f.original {
 		t.Fatal("incoherent publication")
@@ -376,5 +382,184 @@ func TestSelectorColdCachePrecedence(t *testing.T) {
 	}
 	if _, err := outbound.NewSelectorView(members, lookup, "shared", "spare", "obsolete"); err == nil {
 		t.Fatal("hot update accepted missing default")
+	}
+}
+
+type blockingSelectionCache struct {
+	adapter.CacheFile
+	entered, proceed chan struct{}
+}
+
+func (*blockingSelectionCache) LoadSelected(string) string { return "" }
+
+func (c *blockingSelectionCache) StoreSelected(group, _ string) error {
+	if group == "a" {
+		close(c.entered)
+		<-c.proceed
+	}
+	return nil
+}
+
+type interruptRecorder struct{ interrupted *atomic.Bool }
+
+func (r interruptRecorder) Close() error {
+	r.interrupted.Store(true)
+	return nil
+}
+
+func TestSelectionDoesNotInterruptNewConnections(t *testing.T) {
+	for _, hot := range []bool{false, true} {
+		name := "manual"
+		if hot {
+			name = "hot"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateFixture(t)
+			cache := &blockingSelectionCache{entered: make(chan struct{}), proceed: make(chan struct{})}
+			f.a.ctx = service.ContextWith[adapter.CacheFile](service.ExtendContext(f.a.ctx), cache)
+			f.a.interruptExternalConnections = true
+			var oldInterrupted, newInterrupted atomic.Bool
+			defer f.a.AttachConnection(interruptRecorder{&oldInterrupted})()
+			var selectOutbound func() error
+			var expected adapter.Outbound
+			if hot {
+				u, fresh, err := f.stage(context.Background(), outbound.OutboundDelta{
+					Put: []option.Outbound{{Type: C.TypeVLESS, Tag: "fresh"}}, Remove: []string{"shared"},
+					Order:   []string{"a", "b", "fresh", "spare"},
+					Members: map[string][]string{"a": {"fresh", "spare"}, "b": {"spare"}},
+				}, -1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer u.Abort()
+				expected = fresh
+				selectOutbound = func() error {
+					retired, err := u.Publish()
+					if err != nil {
+						return err
+					}
+					return retired.Close()
+				}
+			} else {
+				expected, _ = f.manager.Outbound("spare")
+				selectOutbound = func() error {
+					if !f.a.SelectOutbound("spare") {
+						return errors.New("manual selection rejected")
+					}
+					return nil
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- selectOutbound() }()
+			select {
+			case <-cache.entered:
+			case err := <-done:
+				close(cache.proceed)
+				t.Fatal("selection finished before writing the cache", err)
+			case <-time.After(2 * time.Second):
+				close(cache.proceed)
+				t.Fatal("selection did not reach the cache write")
+			}
+			selected := f.a.Selected("tcp")
+			defer f.a.AttachConnection(interruptRecorder{&newInterrupted})()
+			close(cache.proceed)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if selected != expected {
+				t.Fatal("cache write started before the new selection was visible")
+			}
+			if !oldInterrupted.Load() || newInterrupted.Load() {
+				t.Fatal("selection must interrupt old connections and preserve new ones")
+			}
+		})
+	}
+}
+
+type blockingInterruptCloser struct{ entered, proceed chan struct{} }
+
+func (c blockingInterruptCloser) Close() error {
+	close(c.entered)
+	<-c.proceed
+	return nil
+}
+
+func TestHotSelectionPublishesAndUnlocksBeforeClosing(t *testing.T) {
+	f := newUpdateFixture(t)
+	f.a.interruptExternalConnections = true
+	blocker := blockingInterruptCloser{entered: make(chan struct{}), proceed: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(blocker.proceed) })
+	defer f.a.AttachConnection(blocker)()
+	var externalInterrupted, internalInterrupted atomic.Bool
+	defer f.b.AttachConnection(interruptRecorder{&externalInterrupted})()
+	defer f.b.interruptGroup.Add(interruptRecorder{&internalInterrupted}, false)()
+	u, fresh, err := f.stage(context.Background(), outbound.OutboundDelta{
+		Put: []option.Outbound{{Type: C.TypeVLESS, Tag: "fresh"}}, Remove: []string{"shared"},
+		Order:   []string{"a", "b", "fresh", "spare"},
+		Members: map[string][]string{"a": {"fresh", "spare"}, "b": {"spare"}},
+	}, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Abort()
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		retired, err := u.Publish()
+		if err == nil {
+			err = retired.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-blocker.entered:
+	case err := <-done:
+		t.Fatal("publication finished without interrupting the old connection", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("publication did not reach the blocked close")
+	}
+	spare, _ := f.manager.Outbound("spare")
+	if f.a.Selected("tcp") != fresh || f.b.Selected("tcp") != spare {
+		t.Fatal("old connection started closing before both new selections were visible")
+	}
+	var newInterrupted atomic.Bool
+	attached := make(chan func(), 1)
+	go func() {
+		removeA := f.a.AttachConnection(interruptRecorder{&newInterrupted})
+		removeB := f.b.interruptGroup.Add(interruptRecorder{&newInterrupted}, false)
+		attached <- func() { removeA(); removeB() }
+	}()
+	select {
+	case remove := <-attached:
+		defer remove()
+	case <-time.After(2 * time.Second):
+		t.Fatal("a selector held its registration lock while closing an old connection")
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if newInterrupted.Load() || externalInterrupted.Load() || !internalInterrupted.Load() {
+		t.Fatal("interruption closed a new or exempt connection or missed an eligible old connection")
+	}
+}
+
+func TestManualSelectionPublishesBeforeClosing(t *testing.T) {
+	f := newUpdateFixture(t)
+	f.a.interruptExternalConnections = true
+	blocker := blockingInterruptCloser{entered: make(chan struct{}), proceed: make(chan struct{})}
+	defer f.a.AttachConnection(blocker)()
+	done := make(chan bool, 1)
+	go func() { done <- f.a.SelectOutbound("spare") }()
+	select {
+	case <-blocker.entered:
+	case <-time.After(2 * time.Second):
+		close(blocker.proceed)
+		t.Fatal("selection did not reach the blocked close")
+	}
+	chosen := f.a.Selected("tcp").Tag()
+	close(blocker.proceed)
+	if !<-done || chosen != "spare" {
+		t.Fatal("manual selection did not publish before closing the old connection")
 	}
 }

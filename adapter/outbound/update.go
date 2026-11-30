@@ -80,6 +80,7 @@ func (m *Manager) CloseWith(scope *adapter.Scope) error {
 type mutableSelector interface {
 	adapter.Outbound
 	BuildSelectorView([]string, func(string) (adapter.Outbound, bool), string) (*SelectorView, error)
+	DetachForInterrupt() (unlock, closeDetached func())
 	SelectionChanged(string)
 }
 
@@ -343,12 +344,28 @@ func (u *PreparedUpdate) Publish() (*RetiredLeaves, error) {
 		delete(m.owners, tag)
 	}
 	maps.Copy(m.owners, u.owners)
-	m.graph.current.Store(u.next)
-	u.finished = true
+	type selectionChange struct {
+		selector              mutableSelector
+		member                string
+		unlock, closeDetached func()
+	}
+	var changes []selectionChange
+	// Hold every affected registration lock until the new selection is visible.
 	for tag, view := range u.next.selectors {
 		if view.selected.Tag() != u.base.selectors[tag].selected.Tag() {
-			u.next.index[tag].(mutableSelector).SelectionChanged(view.selected.Tag())
+			selector := u.next.index[tag].(mutableSelector)
+			unlock, closeDetached := selector.DetachForInterrupt()
+			changes = append(changes, selectionChange{selector, view.selected.Tag(), unlock, closeDetached})
 		}
+	}
+	m.graph.current.Store(u.next)
+	u.finished = true
+	for _, change := range changes {
+		change.unlock()
+	}
+	for _, change := range changes {
+		change.closeDetached()
+		change.selector.SelectionChanged(change.member)
 	}
 	if m.notify != nil {
 		m.notify()

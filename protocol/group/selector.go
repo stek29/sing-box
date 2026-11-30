@@ -128,7 +128,11 @@ func (s *Selector) References() []string {
 }
 
 func (s *Selector) SelectOutbound(tag string) bool {
-	return s.graph.Select(s.Tag(), tag, s.SelectionChanged)
+	return s.graph.Select(s.Tag(), tag, s.DetachForInterrupt, s.SelectionChanged)
+}
+
+func (s *Selector) DetachForInterrupt() (unlock, closeDetached func()) {
+	return s.interruptGroup.DetachForInterrupt(s.interruptExternalConnections)
 }
 
 func (s *Selector) SelectionChanged(tag string) {
@@ -141,7 +145,6 @@ func (s *Selector) SelectionChanged(tag string) {
 			}
 		}
 	}
-	s.interruptGroup.Interrupt(s.interruptExternalConnections)
 	if s.history != nil {
 		s.history.NotifyUpdated()
 	}

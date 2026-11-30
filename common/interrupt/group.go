@@ -48,6 +48,14 @@ func (g *Group) NewPacketConn(conn net.PacketConn, isExternal bool) net.PacketCo
 }
 
 func (g *Group) Interrupt(interruptExternalConnections bool) {
+	unlock, closeDetached := g.DetachForInterrupt(interruptExternalConnections)
+	unlock()
+	closeDetached()
+}
+
+// DetachForInterrupt removes eligible connections while holding the registration
+// lock. The caller must unlock before closing the detached connections.
+func (g *Group) DetachForInterrupt(interruptExternalConnections bool) (unlock, closeDetached func()) {
 	g.access.Lock()
 	var closers []io.Closer
 	for element := g.connections.Front(); element != nil; {
@@ -58,8 +66,9 @@ func (g *Group) Interrupt(interruptExternalConnections bool) {
 		}
 		element = nextElement
 	}
-	g.access.Unlock()
-	for _, closer := range closers {
-		closer.Close()
+	return g.access.Unlock, func() {
+		for _, closer := range closers {
+			closer.Close()
+		}
 	}
 }

@@ -112,7 +112,7 @@ func (g *Graph) StartSelector(tag string, selector *SelectorView) error {
 	return nil
 }
 
-func (g *Graph) Select(tag, member string, changed func(string)) bool {
+func (g *Graph) Select(tag, member string, detach func() (unlock, closeDetached func()), changed func(string)) bool {
 	g.write.Lock()
 	defer g.write.Unlock()
 	old := g.current.Load()
@@ -131,7 +131,10 @@ func (g *Graph) Select(tag, member string, changed func(string)) bool {
 	next := *old
 	next.selectors = maps.Clone(old.selectors)
 	next.selectors[tag] = &selector
+	unlock, closeDetached := detach()
 	g.current.Store(&next)
+	unlock()
+	closeDetached()
 	changed(member)
 	return true
 }
