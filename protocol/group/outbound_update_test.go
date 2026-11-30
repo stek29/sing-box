@@ -83,6 +83,9 @@ func newUpdateFixture(t *testing.T) *updateFixture {
 	for _, tag := range []string{"shared", "spare"} {
 		create(tag, C.TypeVLESS, nil)
 	}
+	if err := manager.Initialize(nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, stage := range adapter.ListStartStages {
 		if err := manager.Start(stage, scope); err != nil {
 			t.Fatal(err)
@@ -285,6 +288,44 @@ func TestURLTestConcurrentSelection(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestURLTestCloseBeforeFirstTouch(t *testing.T) {
+	g := &URLTestGroup{close: make(chan struct{})}
+	g.started.Store(true)
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-g.close:
+	default:
+		t.Fatal("closing an idle group did not notify its workers")
+	}
+	g.Touch()
+	if g.ticker != nil {
+		t.Fatal("closed group restarted its ticker")
+	}
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestURLTestFallbackPublishesPairedSelection(t *testing.T) {
+	a, b := makeLeaf("a", -1), makeLeaf("b", -1)
+	g := &URLTestGroup{outbounds: []adapter.Outbound{a, b}, history: urltest.NewHistoryStorage(), interruptGroup: interrupt.NewGroup()}
+	g.selection.Store(urlSelection{tcp: b, udp: b})
+	if !g.performUpdateCheck() {
+		t.Fatal("missing history did not select the fallback")
+	}
+	selection := g.selection.Load()
+	if selection.tcp != a || selection.udp != a {
+		t.Fatal("fallback did not publish both network selections")
+	}
+	u := &URLTest{group: g}
+	references, idle := u.References()
+	if !slices.Equal(references, []string{"a"}) || len(idle) != 0 {
+		t.Fatalf("unexpected fallback references: %v, %v", references, idle)
+	}
 }
 
 type blockedLeaf struct {
