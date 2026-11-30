@@ -38,7 +38,10 @@ Review relevant upstream build/CI changes manually when needed.
 
 Before opening a PR it runs updater regression tests, validates upstream
 ancestry, runs the existing tagged patch race tests, vets the touched packages,
-and builds the CLI. It then explicitly dispatches `Spoofskipper outbound
+and builds the CLI in a read-only job without stored checkout credentials.
+A separate write-enabled job imports the tested Git bundle, verifies its commit
+identity, and publishes it without executing any candidate code. It then
+explicitly dispatches `Spoofskipper outbound
 updates` on the proposed branch so checks attach to the PR commit despite
 GitHub suppressing push/PR workflow events generated with `GITHUB_TOKEN`.
 No PAT or GitHub App secret is needed. Actions must be enabled and the repository
@@ -53,10 +56,12 @@ publishes the tested commit as an immutable module tag. Existing tags are never
 moved. For a fork-only patch release, increment the `-ss.N` suffix in the PR.
 No binary/container/GitHub release is created by this workflow.
 
-If an update PR is pending, the scheduler leaves it alone for review. Rebase or
-merge the current maintenance branch into it when needed and dispatch the fork
-checks again. If a PR is closed unmerged, delete its `upstream/vX.Y.Z` branch
-after review before retrying. Conflicts can be reproduced locally with
+If an update PR is pending, the scheduler preserves its source and ensures its
+current head has running or successful dispatched checks, retrying missing or
+failed dispatches. A pushed branch without a PR is validated again and its PR
+creation retried. Rebase or merge the current maintenance branch into a pending
+PR when needed. To abandon a closed update PR, delete its `upstream/vX.Y.Z`
+branch after review before retrying. Conflicts can be reproduced locally with
 `bash .github/scripts/prepare-upstream.sh vX.Y.Z` from a clean checkout.
 
 Renovate maintains workflow action dependencies only, with automerge disabled.
