@@ -1,12 +1,48 @@
 #!/usr/bin/env python3
 """Exercise real source merges, patch retention, and conflict/downgrade failures."""
 
+import os
 import pathlib
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 SCRIPT = pathlib.Path(__file__).with_name("prepare-upstream.sh").resolve()
+
+
+class DispatchRecoveryTest(unittest.TestCase):
+    def test_existing_pr_dispatch_retry(self):
+        workflow = SCRIPT.parent.parent / "workflows/upstream.yml"
+        step = workflow.read_text().split("- name: Ensure checks on the current PR head", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gh = root / "gh"
+            gh.write_text("""#!/usr/bin/env bash
+set -eu
+case "$1 $2" in
+  'pr view') echo 0123456789012345678901234567890123456789 ;;
+  'run list') echo "$MOCK_CHECKS" ;;
+  'workflow run') echo dispatch >> "$MOCK_TRACE"; exit "$MOCK_DISPATCH_EXIT" ;;
+  *) exit 99 ;;
+esac
+""")
+            gh.chmod(0o755)
+            trace = root / "trace"
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       GITHUB_REPOSITORY="test/fork", BRANCH="upstream/v1.1.0",
+                       MOCK_TRACE=str(trace), MOCK_CHECKS="0", MOCK_DISPATCH_EXIT="1")
+            failed = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, capture_output=True)
+            self.assertNotEqual(failed.returncode, 0)
+            env["MOCK_DISPATCH_EXIT"] = "0"
+            retry = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, capture_output=True)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(trace.read_text().splitlines(), ["dispatch", "dispatch"])
+            env["MOCK_CHECKS"] = "1"
+            existing = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, capture_output=True)
+            self.assertEqual(existing.returncode, 0, existing.stderr)
+            self.assertEqual(trace.read_text().splitlines(), ["dispatch", "dispatch"])
 
 
 def git(repo, *args):
