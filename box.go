@@ -40,6 +40,7 @@ import (
 var _ adapter.SimpleLifecycle = (*Box)(nil)
 
 type Box struct {
+	outboundRegistry    adapter.OutboundRegistry
 	createdAt           time.Time
 	debugOptions        option.DebugOptions
 	logFactory          log.Factory
@@ -62,6 +63,7 @@ type Box struct {
 }
 
 type Options struct {
+	EnableOutboundUpdates bool
 	option.Options
 	Context                    context.Context
 	PlatformLogWriter          log.PlatformWriter
@@ -208,6 +210,9 @@ func New(options Options) (*Box, error) {
 	endpointManager := endpoint.NewManager(endpointRegistry)
 	inboundManager := inbound.NewManager(inboundRegistry, endpointManager)
 	outboundManager := outbound.NewManager(outboundRegistry, endpointManager, routeOptions.Final)
+	if options.EnableOutboundUpdates {
+		outboundManager.OwnUpdateableLeaves(service.PtrFromContext[urltest.HistoryStorage](ctx).NotifyUpdated)
+	}
 	dnsTransportManager := dns.NewTransportManager(dnsTransportRegistry, outboundManager, dnsOptions.Final)
 	serviceManager := boxService.NewManager(serviceRegistry)
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
@@ -466,6 +471,7 @@ func New(options Options) (*Box, error) {
 		timeService.TimeService = ntpService
 	}
 	return &Box{
+		outboundRegistry:    outboundRegistry,
 		network:             networkManager,
 		endpoint:            endpointManager,
 		inbound:             inboundManager,
@@ -504,6 +510,7 @@ func (s *Box) Start() error {
 		s.Close()
 		return err
 	}
+	s.outbound.EnableUpdates()
 	s.logger.Info("sing-box started (", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
 	return nil
 }
@@ -654,7 +661,7 @@ func (s *Box) start() error {
 }
 
 func (s *Box) Close() error {
-	return s.scope.Close()
+	return s.outbound.CloseWith(s.scope)
 }
 
 func (s *Box) Network() adapter.NetworkManager {

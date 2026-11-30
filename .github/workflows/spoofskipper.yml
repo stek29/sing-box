@@ -1,0 +1,25 @@
+name: Spoofskipper outbound updates
+
+on:
+  push:
+    branches: [spoofskipper-hot-update]
+  pull_request:
+    branches: [spoofskipper-v1.14]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run tagged synthetic race tests
+        run: >-
+          go test -race
+          -tags with_quic,with_utls,with_wireguard,with_gvisor,with_clash_api,badlinkname,tfogo_checklinkname0
+          -ldflags=-checklinkname=0
+          . ./adapter ./adapter/outbound ./protocol/group

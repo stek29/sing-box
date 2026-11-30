@@ -1,8 +1,8 @@
 package adapter
 
 import (
+	"container/list"
 	"context"
-	"slices"
 	"sync"
 	"time"
 
@@ -64,7 +64,7 @@ type Scope struct {
 	cancel   context.CancelFunc
 	logger   log.ContextLogger
 	access   sync.Mutex
-	cleanups []func() error
+	cleanups *list.List
 	children map[Lifecycle]*Scope
 }
 
@@ -75,6 +75,7 @@ func NewScope(ctx context.Context, logger log.ContextLogger) *Scope {
 		cancel:   cancel,
 		logger:   logger,
 		children: make(map[Lifecycle]*Scope),
+		cleanups: list.New(),
 	}
 }
 
@@ -84,8 +85,29 @@ func (s *Scope) Context() context.Context {
 
 func (s *Scope) Add(cleanup func() error) {
 	s.access.Lock()
-	s.cleanups = append(s.cleanups, cleanup)
+	s.cleanups.PushBack(cleanup)
 	s.access.Unlock()
+}
+
+// Own creates a separately releasable child. Closing it early also drops the
+// parent's reference, so repeated replacements do not accumulate cleanups.
+func (s *Scope) Own() (*Scope, func() error) {
+	child := NewScope(s.ctx, s.logger)
+	closeChild := sync.OnceValue(child.Close)
+	s.access.Lock()
+	entry := s.cleanups.PushBack(closeChild)
+	s.access.Unlock()
+	return child, func() error {
+		s.access.Lock()
+		s.cleanups.Remove(entry)
+		s.access.Unlock()
+		return closeChild()
+	}
+}
+
+// Cancel signals in-flight starts before their registered cleanups run.
+func (s *Scope) Cancel() {
+	s.cancel()
 }
 
 func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error {
@@ -99,7 +121,7 @@ func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error 
 	if !loaded {
 		child = NewScope(s.ctx, s.logger)
 		s.children[component] = child
-		s.cleanups = append(s.cleanups, func() error {
+		s.cleanups.PushBack(func() error {
 			done := LogElapsed(s.logger, "close ", name)
 			monitor := taskmonitor.New(s.logger, C.StopTimeout)
 			monitor.Start("close ", name)
@@ -129,11 +151,12 @@ func (s *Scope) Close() error {
 	s.access.Lock()
 	s.cancel()
 	cleanups := s.cleanups
-	s.cleanups = nil
+	s.cleanups = list.New()
 	s.children = nil
 	s.access.Unlock()
 	var cleanupErrors []error
-	for _, cleanup := range slices.Backward(cleanups) {
+	for entry := cleanups.Back(); entry != nil; entry = entry.Prev() {
+		cleanup := entry.Value.(func() error)
 		cleanupErrors = append(cleanupErrors, E.Expand(cleanup())...)
 	}
 	return E.Errors(common.Filter(cleanupErrors, func(it error) bool {

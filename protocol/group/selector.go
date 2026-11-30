@@ -13,7 +13,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -37,39 +36,42 @@ type Selector struct {
 	logger                       logger.ContextLogger
 	tags                         []string
 	defaultTag                   string
-	outbounds                    map[string]adapter.Outbound
-	selected                     common.TypedValue[adapter.Outbound]
+	graph                        *outbound.Graph
 	history                      *urltest.HistoryStorage
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
 }
 
 func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
-	outbound := &Selector{
-		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, nil, options.Outbounds),
+	s := &Selector{
+		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, nil, nil),
 		ctx:                          ctx,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
 		logger:                       logger,
-		tags:                         options.Outbounds,
+		tags:                         slices.Clone(options.Outbounds),
 		defaultTag:                   options.Default,
-		outbounds:                    make(map[string]adapter.Outbound),
 		history:                      service.PtrFromContext[urltest.HistoryStorage](ctx),
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: options.InterruptExistConnections,
 	}
-	if len(outbound.tags) == 0 {
+	if manager, ok := s.outbound.(interface{ SelectorGraph() *outbound.Graph }); ok {
+		s.graph = manager.SelectorGraph()
+	} else {
+		s.graph = new(outbound.Graph)
+	}
+	if len(s.tags) == 0 {
 		return nil, E.New("missing tags")
 	}
-	for i, tag := range outbound.tags {
-		if slices.Contains(outbound.tags[:i], tag) {
+	for i, tag := range s.tags {
+		if slices.Contains(s.tags[:i], tag) {
 			return nil, E.New("duplicate tag: ", tag)
 		}
 	}
-	return outbound, nil
+	return s, nil
 }
 
 func (s *Selector) Network() []string {
-	selected := s.selected.Load()
+	selected := s.Selected("")
 	if selected == nil {
 		return []string{N.NetworkTCP, N.NetworkUDP}
 	}
@@ -80,47 +82,37 @@ func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	for i, tag := range s.tags {
-		detour, loaded := s.outbound.Outbound(tag)
-		if !loaded {
-			return E.New("outbound ", i, " not found: ", tag)
-		}
-		s.outbounds[tag] = detour
+	view, err := s.BuildSelectorView(s.tags, s.outbound.Outbound, "")
+	if err != nil {
+		return err
 	}
+	return s.graph.StartSelector(s.Tag(), view)
+}
 
+func (s *Selector) BuildSelectorView(tags []string, lookup func(string) (adapter.Outbound, bool), previous string) (*outbound.SelectorView, error) {
+	var cached string
 	if s.Tag() != "" {
-		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
-		if cacheFile != nil {
-			selected := cacheFile.LoadSelected(s.Tag())
-			if selected != "" {
-				detour, loaded := s.outbounds[selected]
-				if loaded {
-					s.selected.Store(detour)
-					return nil
-				}
-			}
+		if cache := service.FromContext[adapter.CacheFile](s.ctx); cache != nil {
+			cached = cache.LoadSelected(s.Tag())
 		}
 	}
-
-	if s.defaultTag != "" {
-		detour, loaded := s.outbounds[s.defaultTag]
-		if !loaded {
-			return E.New("default outbound not found: ", s.defaultTag)
-		}
-		s.selected.Store(detour)
-		return nil
-	}
-
-	s.selected.Store(s.outbounds[s.tags[0]])
-	return nil
+	return outbound.NewSelectorView(tags, lookup, previous, cached, s.defaultTag)
 }
 
 func (s *Selector) All() []string {
-	return s.tags
+	if view := s.graph.Selector(s.Tag()); view != nil {
+		return view.Tags()
+	}
+	return slices.Clone(s.tags)
 }
 
+func (s *Selector) Dependencies() []string { return s.All() }
+
 func (s *Selector) Selected(network string) adapter.Outbound {
-	return s.selected.Load()
+	if view := s.graph.Selector(s.Tag()); view != nil {
+		return view.Selected()
+	}
+	return nil
 }
 
 func (s *Selector) AttachConnection(closer io.Closer) func() {
@@ -128,21 +120,18 @@ func (s *Selector) AttachConnection(closer io.Closer) func() {
 }
 
 func (s *Selector) References() []string {
-	selected := s.selected.Load()
+	selected := s.Selected("")
 	if selected == nil {
-		return s.tags[:1]
+		return slices.Clone(s.tags[:1])
 	}
 	return []string{selected.Tag()}
 }
 
 func (s *Selector) SelectOutbound(tag string) bool {
-	detour, loaded := s.outbounds[tag]
-	if !loaded {
-		return false
-	}
-	if s.selected.Swap(detour) == detour {
-		return true
-	}
+	return s.graph.Select(s.Tag(), tag, s.SelectionChanged)
+}
+
+func (s *Selector) SelectionChanged(tag string) {
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil {
@@ -156,11 +145,10 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	if s.history != nil {
 		s.history.NotifyUpdated()
 	}
-	return true
 }
 
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := s.selected.Load().DialContext(ctx, network, destination)
+	conn, err := s.Selected("").DialContext(ctx, network, destination)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +156,7 @@ func (s *Selector) DialContext(ctx context.Context, network string, destination 
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	conn, err := s.selected.Load().ListenPacket(ctx, destination)
+	conn, err := s.Selected("").ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
