@@ -87,3 +87,17 @@ validation remain valid. Predicate capability changes require rebuilding the cor
 
 The fork checks include `route/rule` race tests for publication, ownership,
 metadata compatibility, callback behavior and lifecycle invalidation.
+
+## Rule-set readiness
+
+Rule sets can opt into `require_nonempty`. Empty content is rejected before
+publication, so failed local or remote refreshes retain the loaded generation.
+Remote HTTP 304 responses require a validated representation and the matching
+conditional request; they cannot complete an initial load without content.
+
+## Router build profile
+
+The optional `without_api_service` build tag omits only the native
+`services[].type: "api"` daemon management service. Full builds retain it.
+Clash API, DNS, proxy protocols and transports are unchanged. This allows an
+embedder to avoid the unused daemon/gRPC server dependency on constrained hosts.

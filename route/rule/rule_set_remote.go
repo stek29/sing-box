@@ -197,6 +197,9 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	if err != nil {
 		return err
 	}
+	if s.options.RequireNonempty && len(plainRuleSet.Rules) == 0 {
+		return E.New("required rule-set is empty")
+	}
 	rules := make([]adapter.HeadlessRule, len(plainRuleSet.Rules))
 	for i, ruleOptions := range plainRuleSet.Rules {
 		rules[i], err = NewHeadlessRule(s.ctx, ruleOptions)
@@ -234,7 +237,9 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	if err != nil {
 		return err
 	}
-	if s.lastEtag != "" {
+	// lastUpdated and lastEtag belong to a successfully decoded cache entry or download.
+	conditional := !s.lastUpdated.IsZero() && s.lastEtag != ""
+	if conditional {
 		request.Header.Set("If-None-Match", s.lastEtag)
 	}
 	if !isStart {
@@ -248,6 +253,9 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	switch response.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotModified:
+		if !conditional {
+			return E.New("unexpected 304 without a validated rule-set and ETag")
+		}
 		s.lastUpdated = time.Now()
 		if s.cacheFile != nil {
 			savedRuleSet := s.cacheFile.LoadRuleSet(s.tag)
@@ -274,10 +282,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	if err != nil {
 		return err
 	}
-	eTagHeader := response.Header.Get("Etag")
-	if eTagHeader != "" {
-		s.lastEtag = eTagHeader
-	}
+	s.lastEtag = response.Header.Get("Etag")
 	s.lastUpdated = time.Now()
 	if s.cacheFile != nil {
 		err = s.cacheFile.SaveRuleSet(s.tag, &adapter.SavedBinary{

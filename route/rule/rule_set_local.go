@@ -28,27 +28,29 @@ import (
 var _ adapter.RuleSet = (*LocalRuleSet)(nil)
 
 type LocalRuleSet struct {
-	ctx        context.Context
-	logger     logger.Logger
-	tag        string
-	inline     bool
-	content    atomic.Pointer[ruleSetContent]
-	fileFormat string
-	watcher    *fswatch.Watcher
-	access     sync.Mutex
-	closed     bool
-	generation uint64
-	callbacks  list.List[adapter.RuleSetUpdateCallback]
-	refs       atomic.Int32
+	ctx             context.Context
+	logger          logger.Logger
+	tag             string
+	inline          bool
+	content         atomic.Pointer[ruleSetContent]
+	requireNonempty bool
+	fileFormat      string
+	watcher         *fswatch.Watcher
+	access          sync.Mutex
+	closed          bool
+	generation      uint64
+	callbacks       list.List[adapter.RuleSetUpdateCallback]
+	refs            atomic.Int32
 }
 
 func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
 	ruleSet := &LocalRuleSet{
-		ctx:        ctx,
-		logger:     logger,
-		tag:        tag,
-		inline:     options.Type == C.RuleSetTypeInline,
-		fileFormat: options.Format,
+		ctx:             ctx,
+		logger:          logger,
+		tag:             tag,
+		inline:          options.Type == C.RuleSetTypeInline,
+		fileFormat:      options.Format,
+		requireNonempty: options.RequireNonempty,
 	}
 	if ruleSet.inline {
 		if len(options.InlineOptions.Rules) == 0 {
@@ -248,6 +250,9 @@ func cloneRuleOption[T any](value *T) *T {
 }
 
 func (s *LocalRuleSet) buildRules(headlessRules []option.HeadlessRule) (*ruleSetContent, error) {
+	if s.requireNonempty && len(headlessRules) == 0 {
+		return nil, E.New("required rule-set is empty")
+	}
 	rules := make([]adapter.HeadlessRule, len(headlessRules))
 	for i, ruleOptions := range headlessRules {
 		rule, err := NewHeadlessRule(s.ctx, ruleOptions)
