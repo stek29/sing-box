@@ -24,10 +24,10 @@ declaration remains `github.com/sagernet/sing-box`; consumers replace it with
 `github.com/stek29/spoofskipper-sing-box vX.Y.Z-ss.N`.
 
 `spoofskipper-v1.14` is the maintenance and default branch. The name is
-historical; stable minor updates are also proposed for review. The daily
-`Update stable upstream` workflow reads the latest non-prerelease GitHub
-release from SagerNet/sing-box, fetches its exact tag, and merges actual source
-into `upstream/vX.Y.Z`. It retains the fork patch commits as ancestors. Merge
+historical; stable minor updates are also proposed for review. The weekly
+`Update stable upstream` workflow runs Saturday at 07:23 UTC and reads the latest
+non-prerelease GitHub release from SagerNet/sing-box, fetches its exact tag, and
+merges actual source into `upstream/vX.Y.Z`. It retains the fork patch commits as ancestors. Merge
 conflicts fail the workflow visibly and leave the maintenance branch unchanged.
 It updates `UPSTREAM_VERSION` and proposes `FORK_VERSION=vX.Y.Z-ss.1` only
 after the source merge. A version-string change alone fails ancestry checks.
