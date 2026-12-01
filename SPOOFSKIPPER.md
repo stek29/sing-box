@@ -75,3 +75,15 @@ Activation: merge the maintenance setup PR into the default branch, then run
 the resulting update PR and explicitly dispatched checks. Scheduled workflows
 only run from the default branch; GitHub can suspend them after 60 days without
 repository activity. Keep Actions failure notifications enabled.
+
+## Inline rule-set replacement
+
+`LocalRuleSet.PrepareInlineRules` validates and owns a replacement for an inline
+rule-set before returning a one-shot `func() error` publication closure. Closing
+or replacing the set invalidates outstanding preparations. Callers must serialize
+lifecycle and coordinated updates; publication across several tags is not atomic.
+Replacements preserve all rule-set metadata flags so startup observers and DNS
+validation remain valid. Predicate capability changes require rebuilding the core.
+
+The fork checks include `route/rule` race tests for publication, ownership,
+metadata compatibility, callback behavior and lifecycle invalidation.
