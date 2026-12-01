@@ -20,12 +20,13 @@ import (
 )
 
 type _RuleSet struct {
-	Type          string                     `json:"type,omitempty" enum:"inline,local,remote"`
-	Tag           badoption.Listable[string] `json:"tag"`
-	Format        string                     `json:"format,omitempty" enum:"source,binary"`
-	InlineOptions PlainRuleSet               `json:"-"`
-	LocalOptions  LocalRuleSet               `json:"-"`
-	RemoteOptions RemoteRuleSet              `json:"-"`
+	Type            string                     `json:"type,omitempty" enum:"inline,local,remote"`
+	Tag             badoption.Listable[string] `json:"tag"`
+	Format          string                     `json:"format,omitempty" enum:"source,binary"`
+	RequireNonempty bool                       `json:"require_nonempty,omitempty"`
+	InlineOptions   PlainRuleSet               `json:"-"`
+	LocalOptions    LocalRuleSet               `json:"-"`
+	RemoteOptions   RemoteRuleSet              `json:"-"`
 }
 
 type RuleSet _RuleSet
@@ -147,6 +148,7 @@ func (r RuleSet) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
 		inlineVariant := schema.StrictObject()
 		inlineVariant.Properties.Put("type", schema.StringEnum(C.RuleSetTypeInline, ""))
 		inlineVariant.Properties.Put("tag", tagNode)
+		inlineVariant.Properties.Put("require_nonempty", schema.BooleanNode())
 		inlineVariant.Properties.Put("rules", &schema.Node{Type: "array", Items: headlessRef})
 		inlineVariant.Required = []string{"tag"}
 
@@ -154,6 +156,7 @@ func (r RuleSet) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
 		localVariant.Properties.Put("type", schema.StringConst(C.RuleSetTypeLocal))
 		localVariant.Properties.Put("tag", tagNode)
 		localVariant.Properties.Put("format", formatNode)
+		localVariant.Properties.Put("require_nonempty", schema.BooleanNode())
 		err = builder.FlattenStruct(localVariant, reflect.TypeFor[LocalRuleSet]())
 		if err != nil {
 			return nil, err
@@ -164,6 +167,7 @@ func (r RuleSet) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
 		remoteVariant.Properties.Put("type", schema.StringConst(C.RuleSetTypeRemote))
 		remoteVariant.Properties.Put("tag", tagNode)
 		remoteVariant.Properties.Put("format", formatNode)
+		remoteVariant.Properties.Put("require_nonempty", schema.BooleanNode())
 		err = builder.FlattenStruct(remoteVariant, reflect.TypeFor[RemoteRuleSet]())
 		if err != nil {
 			return nil, err

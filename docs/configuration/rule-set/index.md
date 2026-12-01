@@ -103,6 +103,13 @@ Format of rule-set file, `source` or `binary`.
 
 Optional when `path` or `url` uses `json` or `srs` as extension.
 
+#### require_nonempty
+
+When true, a file with zero top-level rules is rejected. Local reloads and remote
+refreshes keep the last successfully loaded rule-set. At startup, a remote
+rule-set can recover from an empty cache or seed by loading another valid source.
+Defaults to false. Inline rule-sets always require at least one rule.
+
 ### Local Fields
 
 #### path

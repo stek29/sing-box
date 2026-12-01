@@ -15190,6 +15190,9 @@
                 }
               ]
             },
+            "require_nonempty": {
+              "type": "boolean"
+            },
             "rules": {
               "type": "array",
               "items": {
@@ -15228,6 +15231,9 @@
                 "binary"
               ]
             },
+            "require_nonempty": {
+              "type": "boolean"
+            },
             "path": {
               "type": "string"
             }
@@ -15263,6 +15269,9 @@
                 "source",
                 "binary"
               ]
+            },
+            "require_nonempty": {
+              "type": "boolean"
             },
             "url": {
               "type": "string"
