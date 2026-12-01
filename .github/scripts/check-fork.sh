@@ -14,6 +14,6 @@ git fetch --no-tags https://github.com/SagerNet/sing-box.git "refs/tags/$upstrea
 git merge-base --is-ancestor 'FETCH_HEAD^{commit}' HEAD
 
 tags=with_quic,with_utls,with_wireguard,with_gvisor,with_clash_api,badlinkname,tfogo_checklinkname0
-go test -race -tags "$tags" -ldflags=-checklinkname=0 . ./adapter ./adapter/outbound ./protocol/group
-go vet -tags "$tags" . ./adapter ./adapter/outbound ./protocol/group
+go test -race -tags "$tags" -ldflags=-checklinkname=0 . ./adapter ./adapter/outbound ./protocol/group ./route/rule
+go vet -tags "$tags" . ./adapter ./adapter/outbound ./protocol/group ./route/rule
 go build -tags "$tags" -ldflags=-checklinkname=0 -o "${RUNNER_TEMP:-/tmp}/spoofskipper-sing-box" ./cmd/sing-box
